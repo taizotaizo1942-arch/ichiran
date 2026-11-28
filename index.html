@@ -1,0 +1,289 @@
+<!DOCTYPE html>
+<html lang="ja">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+<meta name="robots" content="noindex,nofollow">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<meta name="mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
+<meta name="apple-mobile-web-app-title" content="一覧">
+<meta name="theme-color" content="#20242f">
+<link rel="manifest" href="manifest.webmanifest">
+<link rel="apple-touch-icon" href="icon-180.png">
+<title>一覧</title>
+<style>
+:root{--bg:#14161d;--card:#1f232e;--line:#2e3342;--fg:#e9ecf3;--sub:#9aa3b8;--pink:#f0aac8;--green:#78d2a0;--red:#ff8a8a;--yellow:#f2d27a}
+*{box-sizing:border-box;-webkit-tap-highlight-color:transparent}
+html,body{margin:0;background:var(--bg);color:var(--fg);font:16px/1.5 -apple-system,"Hiragino Sans","Noto Sans JP",sans-serif}
+body{padding:env(safe-area-inset-top) 0 calc(64px + env(safe-area-inset-bottom))}
+button,input,select{font:inherit;color:inherit}
+#main{padding:10px 12px}
+.lock{max-width:420px;margin:18vh auto 0;padding:0 20px;text-align:center}
+.lock input{width:100%;padding:14px;border-radius:12px;border:1px solid var(--line);background:var(--card);font-size:18px;letter-spacing:.04em}
+.lock button{margin-top:14px;width:100%;padding:14px;border:0;border-radius:12px;background:var(--pink);color:#2a1020;font-weight:700}
+.msg{margin-top:14px;color:var(--sub);font-size:14px;white-space:pre-wrap}
+.msg.err{color:var(--red)}
+#tabs[hidden]{display:none}
+#tabs{position:fixed;left:0;right:0;bottom:0;display:flex;background:#1a1d26;border-top:1px solid var(--line);padding-bottom:env(safe-area-inset-bottom)}
+#tabs button{flex:1;padding:12px 0;border:0;background:none;color:var(--sub);font-size:14px}
+#tabs button.on{color:var(--pink);font-weight:700}
+.head{position:sticky;top:0;z-index:5;background:var(--bg);padding:6px 0 8px;border-bottom:1px solid var(--line)}
+.stamp{font-size:14px}
+.stamp.old{color:var(--red);font-weight:700}
+.sync{font-size:13px;color:var(--sub)}
+</style>
+</head>
+<body>
+<div id="main"></div>
+<nav id="tabs" hidden></nav>
+<script src="fflate.js"></script>
+<script>
+"use strict";
+// ---------------------------------------------------------------- 枠（スマホのアプリ 第1世代 2026-11-28）
+// 枠が画面に渡すのは：束を読む（ctx.bundle）・印を付ける／外す（ctx.mark）・印を読む（ctx.marks）・届けを送る（自動）・端末に控える（自動）
+// 画面は screens/<名前>.js が App.screen("<名前>", {...}) で足す。下のタブは目次にある画面の数だけ出る。
+const App = (() => {
+  const VERSION = "第1世代 (2026-11-28)";
+  const SCREENS = {};
+  const enc = new TextEncoder(), dec = new TextDecoder();
+  // ---- 端末の中の控え（IndexedDB の1つの箱）
+  let dbp = null;
+  function db() {
+    if (!dbp) dbp = new Promise((ok, ng) => {
+      const r = indexedDB.open("ichiran", 1);
+      r.onupgradeneeded = () => r.result.createObjectStore("kv");
+      r.onsuccess = () => ok(r.result);
+      r.onerror = () => ng(r.error);
+    });
+    return dbp;
+  }
+  async function kget(k) { const d = await db(); return new Promise((ok, ng) => { const q = d.transaction("kv").objectStore("kv").get(k); q.onsuccess = () => ok(q.result); q.onerror = () => ng(q.error); }); }
+  async function kset(k, v) { const d = await db(); return new Promise((ok, ng) => { const t = d.transaction("kv", "readwrite"); t.objectStore("kv").put(v, k); t.oncomplete = () => ok(); t.onerror = () => ng(t.error); }); }
+  async function kdel(k) { const d = await db(); return new Promise((ok) => { const t = d.transaction("kv", "readwrite"); t.objectStore("kv").delete(k); t.oncomplete = () => ok(); }); }
+
+  // ---- 鍵：NJA1＋塩16＋回数4＋番号12＋暗号（AES-256-GCM）。中身は gzip した JSON
+  const hex = (u) => Array.from(u, (b) => b.toString(16).padStart(2, "0")).join("");
+  let PASS = null;            // 合言葉から作った鍵の元（取り出せない形）
+  const KEYS = {};            // 塩と回数ごとの鍵
+  async function keyFor(salt, n) {
+    const id = hex(salt) + ":" + n;
+    if (KEYS[id]) return KEYS[id];
+    let k = await kget("鍵:" + id);
+    if (!k) {
+      if (!PASS) throw new Error("合言葉がまだ入っていません");
+      k = await crypto.subtle.deriveKey({ name: "PBKDF2", hash: "SHA-256", salt, iterations: n }, PASS, { name: "AES-GCM", length: 256 }, false, ["encrypt", "decrypt"]);
+      await kset("鍵:" + id, k);
+    }
+    KEYS[id] = k;
+    return k;
+  }
+  async function openBox(buf) {
+    const u = new Uint8Array(buf);
+    if (dec.decode(u.slice(0, 4)) !== "NJA1") throw new Error("包み方の印がちがいます");
+    const salt = u.slice(4, 20), n = new DataView(u.buffer, u.byteOffset + 20, 4).getUint32(0), iv = u.slice(24, 36);
+    const k = await keyFor(salt, n);
+    const z = new Uint8Array(await crypto.subtle.decrypt({ name: "AES-GCM", iv }, k, u.slice(36)));
+    return { obj: JSON.parse(dec.decode(fflate.gunzipSync(z))), salt, n };
+  }
+  async function sealBox(obj, salt, n) {
+    const k = await keyFor(salt, n);
+    const iv = crypto.getRandomValues(new Uint8Array(12));
+    const z = fflate.gzipSync(enc.encode(JSON.stringify(obj)), { level: 9, mtime: 0 });
+    const ct = new Uint8Array(await crypto.subtle.encrypt({ name: "AES-GCM", iv }, k, z));
+    const head = new Uint8Array(36);
+    head.set(enc.encode("NJA1"), 0); head.set(salt, 4); new DataView(head.buffer).setUint32(20, n); head.set(iv, 24);
+    const out = new Uint8Array(36 + ct.length); out.set(head, 0); out.set(ct, 36);
+    return out;
+  }
+
+  // ---- 状態
+  const st = { mokuji: null, salt: null, n: 0, bundles: {}, marks: {}, sent: {}, device: null, screen: null, online: true, lastSend: "", sendErr: "" };
+  const $ = (s) => document.querySelector(s);
+  const main = $("#main");
+
+  async function fetchEnc(path) {
+    const r = await fetch(path + "?v=" + Date.now(), { cache: "no-store" });
+    if (!r.ok) throw new Error(path + " が " + r.status);
+    return await r.arrayBuffer();
+  }
+
+  // ---- 合言葉の画面
+  function lockScreen(msg, err) {
+    $("#tabs").hidden = true;
+    main.innerHTML = '<div class="lock"><div style="font-size:22px;font-weight:700">一覧</div>' +
+      '<div class="msg">合言葉を入れてください（最初の1回だけ）</div>' +
+      '<input id="pw" type="password" autocomplete="current-password" autocapitalize="off" spellcheck="false">' +
+      '<button id="go">開ける</button><div class="msg' + (err ? " err" : "") + '" id="m">' + (msg || "") + "</div></div>";
+    $("#go").onclick = async () => {
+      const pw = $("#pw").value.trim();
+      if (!pw) return;
+      $("#m").className = "msg"; $("#m").textContent = "鍵を作っています（数秒）…";
+      PASS = await crypto.subtle.importKey("raw", enc.encode(pw), "PBKDF2", false, ["deriveKey"]);
+      try {
+        const buf = await fetchEnc("d/mokuji.enc");
+        const r = await openBox(buf);
+        await kset("目次", new Uint8Array(buf));
+        PASS = null;
+        await start(r);
+      } catch (e) {
+        PASS = null;
+        for (const k of Object.keys(KEYS)) delete KEYS[k];
+        await clearKeys();
+        lockScreen("開けませんでした（合言葉がちがうか、つながっていません）\n" + (e.message || e), true);
+      }
+    };
+  }
+  async function clearKeys() {
+    const d = await db();
+    await new Promise((ok) => { const t = d.transaction("kv", "readwrite"); const s = t.objectStore("kv"); const q = s.getAllKeys(); q.onsuccess = () => { for (const k of q.result) if (String(k).startsWith("鍵:")) s.delete(k); }; t.oncomplete = ok; });
+  }
+
+  // ---- 立ち上げ：目次 → 束（変わったものだけ）→ 画面
+  async function boot() {
+    st.device = (await kget("端末")) || null;
+    if (!st.device) { st.device = "d" + hex(crypto.getRandomValues(new Uint8Array(4))); await kset("端末", st.device); }
+    st.marks = (await kget("印")) || {};
+    st.sent = (await kget("送った印")) || {};
+    let r = null, buf = null;
+    try { buf = await fetchEnc("d/mokuji.enc"); } catch (e) { st.online = false; }
+    try {
+      if (buf) { r = await openBox(buf); await kset("目次", new Uint8Array(buf)); }
+    } catch (e) { r = null; if (!(await kget("目次"))) return lockScreen(); }
+    if (!r) {
+      const keep = await kget("目次");
+      if (!keep) return lockScreen(st.online ? "" : "つながっていません。電波のある所で一度開いてください", !st.online);
+      try { r = await openBox(keep.buffer); } catch (e) { return lockScreen(); }
+    }
+    await start(r);
+  }
+  async function start(r) {
+    st.mokuji = r.obj; st.salt = r.salt; st.n = r.n;
+    for (const sc of st.mokuji["画面"] || []) {
+      for (const b of sc["束"] || []) {
+        const id = sc["名前"] + "/" + b["名前"];
+        const keep = await kget("束:" + id);
+        let obj = null;
+        if (keep && keep.照合 === b["照合"]) obj = keep.obj;
+        else {
+          try { const x = await openBox(await fetchEnc("d/" + id + ".enc")); obj = x.obj; await kset("束:" + id, { 照合: b["照合"], obj }); }
+          catch (e) { st.online = false; if (keep) obj = keep.obj; }
+        }
+        if (obj) { st.bundles[id] = obj; adoptPcMarks(sc["名前"], obj); }
+      }
+    }
+    drawTabs();
+    const last = (await kget("最後の画面")) || ((st.mokuji["画面"] || [])[0] || {})["名前"];
+    show(last);
+    if (Object.keys(pending()).length) scheduleSend(500);
+  }
+  // PC が返した印（束の「印」）を、端末の印に合わせる。食い違ったら新しいほう
+  function adoptPcMarks(screen, obj) {
+    const pin = obj["印"] || {};
+    const m = st.marks[screen] || (st.marks[screen] = {});
+    let ch = false;
+    for (const [vid, v] of Object.entries(pin)) {
+      if (!m[vid] || m[vid][1] < v[1]) { m[vid] = [v[0], v[1], v[2] || "PC"]; ch = true; }
+    }
+    if (ch) kset("印", st.marks);
+  }
+  function drawTabs() {
+    const t = $("#tabs");
+    const list = st.mokuji["画面"] || [];
+    t.innerHTML = "";
+    t.hidden = list.length < 2;
+    for (const sc of list) {
+      const b = document.createElement("button");
+      b.textContent = sc["題"] || sc["名前"];
+      b.dataset.name = sc["名前"];
+      b.onclick = () => show(sc["名前"]);
+      t.appendChild(b);
+    }
+  }
+  function show(name) {
+    const sc = (st.mokuji["画面"] || []).find((s) => s["名前"] === name) || (st.mokuji["画面"] || [])[0];
+    if (!sc) { main.innerHTML = '<div class="msg">画面がありません</div>'; return; }
+    st.screen = sc["名前"];
+    kset("最後の画面", st.screen);
+    for (const b of document.querySelectorAll("#tabs button")) b.classList.toggle("on", b.dataset.name === st.screen);
+    const S = SCREENS[st.screen];
+    if (!S) { main.innerHTML = '<div class="msg err">この画面の部品がまだありません：' + st.screen + "</div>"; return; }
+    S.draw(main, ctxFor(sc));
+  }
+  function ctxFor(sc) {
+    const name = sc["名前"];
+    return {
+      bundle: (b) => st.bundles[name + "/" + (b || (sc["束"][0] || {})["名前"])],
+      marks: () => st.marks[name] || {},
+      mark: (id, state) => { const m = st.marks[name] || (st.marks[name] = {}); m[id] = [state, new Date().toISOString().replace(/\.\d+Z$/, "Z"), "iPhone"]; kset("印", st.marks); scheduleSend(3000); },
+      status: () => status(name),
+      oldDays: st.mokuji["古いと知らせる日数"] || 2,
+      online: () => st.online,
+    };
+  }
+  // ---- 届け（スマホ → PC）：画面ごとに1ファイル。端末の印を全部入れる（外した印も「外した・いつ」で残る）
+  function pending() {
+    const out = {};
+    for (const [sc, m] of Object.entries(st.marks)) for (const [vid, v] of Object.entries(m)) if (v[2] !== "PC" && (st.sent[sc] || {})[vid] !== v[1]) (out[sc] = out[sc] || {})[vid] = v;
+    return out;
+  }
+  function status(name) {
+    const m = st.marks[name] || {};
+    const pin = ((st.bundles[name + "/ichiran"] || {})["印"]) || {};
+    let reached = 0, notyet = 0, unsent = 0;
+    for (const [vid, v] of Object.entries(m)) {
+      if (v[2] === "PC") continue;
+      if (pin[vid] && pin[vid][1] >= v[1]) reached++;
+      else if ((st.sent[name] || {})[vid] === v[1]) notyet++;
+      else unsent++;
+    }
+    return { reached, notyet, unsent, lastSend: st.lastSend, err: st.sendErr };
+  }
+  let timer = null;
+  function scheduleSend(ms) { clearTimeout(timer); timer = setTimeout(sendNow, ms); }
+  async function sendNow() {
+    const p = pending();
+    const tok = st.mokuji && st.mokuji["送る鍵"], repo = st.mokuji && st.mokuji["置き場所"];
+    if (!Object.keys(p).length || !tok || !repo) return;
+    for (const sc of Object.keys(p)) {
+      const all = st.marks[sc];
+      try {
+        const body = await sealBox({ 端末: st.device, 端末の名前: "iPhone", 画面: sc, 送った: new Date().toISOString(), 印: all }, st.salt, st.n);
+        const path = st.device + "/" + sc + ".enc";
+        const url = (st.mokuji["API"] || "https://api.github.com") + "/repos/" + repo + "/contents/" + path;
+        const H = { Authorization: "Bearer " + tok, Accept: "application/vnd.github+json", "X-GitHub-Api-Version": "2022-11-28" };
+        let sha = null;
+        const g = await fetch(url + "?ref=todoke&v=" + Date.now(), { headers: H, cache: "no-store" });
+        if (g.ok) sha = (await g.json()).sha; else if (g.status !== 404) throw new Error("読めません " + g.status);
+        let b64 = ""; for (let i = 0; i < body.length; i += 0x8000) b64 += String.fromCharCode.apply(null, body.subarray(i, i + 0x8000));
+        const req = { message: "届け " + sc, content: btoa(b64), branch: "todoke" };
+        if (sha) req.sha = sha;
+        const r = await fetch(url, { method: "PUT", headers: H, body: JSON.stringify(req), keepalive: body.length < 60000 });
+        if (!r.ok) throw new Error("送れません " + r.status);
+        const s = st.sent[sc] || (st.sent[sc] = {});
+        for (const [vid, v] of Object.entries(all)) s[vid] = v[1];
+        await kset("送った印", st.sent);
+        st.lastSend = new Date().toLocaleTimeString("ja-JP", { hour: "2-digit", minute: "2-digit" });
+        st.sendErr = "";
+      } catch (e) {
+        st.sendErr = "送れませんでした（次に開いたとき送ります）";
+      }
+    }
+    if (SCREENS[st.screen] && SCREENS[st.screen].refresh) SCREENS[st.screen].refresh();
+  }
+  document.addEventListener("visibilitychange", () => { if (document.visibilityState === "hidden") sendNow(); });
+  window.addEventListener("pagehide", () => sendNow());
+
+  return {
+    VERSION,
+    screen: (name, def) => { SCREENS[name] = def; },
+    boot,
+    _st: st, _sendNow: sendNow,
+  };
+})();
+if ("serviceWorker" in navigator) navigator.serviceWorker.register("sw.js").catch(() => {});
+</script>
+<script src="screens/sakanobori.js"></script>
+<script>App.boot();</script>
+</body>
+</html>
